@@ -3,10 +3,15 @@
   const AI_KEY_STORAGE = 'youdu-web-ai-key';
   const AI_MODEL_STORAGE = 'youdu-web-ai-model';
   const MAIL_CFG_STORAGE = 'youdu-web-mail-cfg';
+  const GIST_TOKEN_STORAGE = 'youdu-web-gist-token';
+  const GIST_CFG_STORAGE = 'youdu-web-gist-cfg';
+  const GIST_FILENAME = 'youdu-backup.json';
+  const GIST_API = 'https://api.github.com/gists';
   const DEFAULT_MODEL = 'deepseek-flash';
   const DEEPSEEK_URL = 'https://api.deepseek.com/chat/completions';
 
   let aiBusy = false;
+  let gistBusy = false;
   let cachedPrompts = null;
   let latestNotes = [];
 
@@ -537,6 +542,385 @@
     };
     reader.readAsText(file, 'utf-8');
   };
+
+  function getGistToken() {
+    try {
+      return (localStorage.getItem(GIST_TOKEN_STORAGE) || '').trim();
+    } catch (e) {
+      return '';
+    }
+  }
+
+  function loadGistCfg() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(GIST_CFG_STORAGE) || 'null');
+      return {
+        gistId: raw && typeof raw.gistId === 'string' ? raw.gistId.trim() : '',
+        lastBackupAt: raw && typeof raw.lastBackupAt === 'number' ? raw.lastBackupAt : 0
+      };
+    } catch (e) {
+      return { gistId: '', lastBackupAt: 0 };
+    }
+  }
+
+  function saveGistCfg(cfg) {
+    try {
+      localStorage.setItem(GIST_CFG_STORAGE, JSON.stringify(cfg));
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function gistHeaders(token, withJsonBody) {
+    const h = {
+      Authorization: 'Bearer ' + token,
+      Accept: 'application/vnd.github+json',
+      'X-GitHub-Api-Version': '2022-11-28'
+    };
+    if (withJsonBody) {
+      h['Content-Type'] = 'application/json; charset=utf-8';
+    }
+    return h;
+  }
+
+  async function gistFetch(url, options) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 30000);
+    try {
+      return await fetch(url, Object.assign({}, options, { signal: controller.signal }));
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  function mapGistError(status) {
+    if (status === 401) return 'GitHub Token 无效或已过期，请在设置中重新填写。';
+    if (status === 403) return 'Token 权限不足，请确认已开启 Gists 读写权限。';
+    if (status === 404) return '未找到对应的云端备份 Gist。';
+    if (status === 422) return '备份内容提交失败，请稍后重试。';
+    return 'GitHub 接口返回错误（HTTP ' + status + '），请稍后重试。';
+  }
+
+  async function findExistingYouduGist(token) {
+    const res = await gistFetch(GIST_API + '?per_page=100', {
+      method: 'GET',
+      headers: gistHeaders(token, false)
+    });
+    if (!res.ok) {
+      throw new Error(mapGistError(res.status));
+    }
+    const list = await res.json();
+    if (!Array.isArray(list)) return '';
+    const matches = list
+      .filter((g) => g && g.public === false && g.files && g.files[GIST_FILENAME])
+      .sort((a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || '')));
+    return matches.length && matches[0].id ? matches[0].id : '';
+  }
+
+  function refreshGistStatus() {
+    const token = getGistToken();
+    const cfg = loadGistCfg();
+    let text;
+    if (!token) {
+      text = '尚未配置 GitHub Token。配置后可一键覆盖备份到私密 Gist，手机不留多余文件。';
+    } else {
+      text =
+        '已连接 GitHub 私密备份' +
+        (cfg.lastBackupAt ? ' · 最近备份：' + formatDateTime(cfg.lastBackupAt) : ' · 尚未执行过备份') +
+        (cfg.gistId ? '（ID: ' + cfg.gistId.slice(0, 8) + '…）' : '');
+    }
+    const elMore = document.getElementById('gistBackupStatus');
+    const elNotes = document.getElementById('gistNotesStatus');
+    if (elMore) elMore.textContent = text;
+    if (elNotes) elNotes.textContent = text;
+  }
+
+  window.backupToGist = async function () {
+    if (gistBusy) {
+      notifyToast('正在同步云端备份，请稍候…');
+      return;
+    }
+    const token = getGistToken();
+    if (!token) {
+      notifyToast('请先填写 GitHub Token');
+      window.configureGistBackup();
+      return;
+    }
+    let parsedState = null;
+    try {
+      parsedState = JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null');
+    } catch (e) {}
+    if (!parsedState || typeof parsedState !== 'object') {
+      notifyToast('当前没有可备份的记录。');
+      return;
+    }
+
+    const payload = {
+      app: 'youdu',
+      version: '0.8.2-web',
+      backedUpAt: new Date().toISOString(),
+      state: parsedState
+    };
+    const bodyJson = JSON.stringify({
+      description: '有度（Youdu Daybook）个人数据备份',
+      files: {
+        [GIST_FILENAME]: {
+          content: JSON.stringify(payload, null, 2)
+        }
+      }
+    });
+
+    gistBusy = true;
+    notifyToast('正在备份到 GitHub 私密 Gist…');
+    try {
+      const cfg = loadGistCfg();
+      if (!cfg.gistId) {
+        cfg.gistId = await findExistingYouduGist(token);
+      }
+
+      let res = null;
+      if (cfg.gistId) {
+        res = await gistFetch(GIST_API + '/' + encodeURIComponent(cfg.gistId), {
+          method: 'PATCH',
+          headers: gistHeaders(token, true),
+          body: bodyJson
+        });
+        if (res.status === 404) {
+          cfg.gistId = '';
+          res = null;
+        }
+      }
+
+      if (!res) {
+        const createBodyJson = JSON.stringify({
+          description: '有度（Youdu Daybook）个人数据备份',
+          public: false,
+          files: {
+            [GIST_FILENAME]: {
+              content: JSON.stringify(payload, null, 2)
+            }
+          }
+        });
+        res = await gistFetch(GIST_API, {
+          method: 'POST',
+          headers: gistHeaders(token, true),
+          body: createBodyJson
+        });
+      }
+
+      if (!res.ok) {
+        throw new Error(mapGistError(res.status));
+      }
+
+      const data = await res.json();
+      if (data && data.id) {
+        cfg.gistId = data.id;
+      }
+      cfg.lastBackupAt = Date.now();
+      saveGistCfg(cfg);
+      refreshGistStatus();
+      notifyToast('云端备份成功（已覆盖旧备份）。');
+    } catch (e) {
+      notifyToast(e && e.message && e.name !== 'AbortError' ? e.message : '连接 GitHub 失败或超时，请检查网络后重试。');
+    } finally {
+      gistBusy = false;
+    }
+  };
+
+  window.restoreFromGist = async function () {
+    if (gistBusy) {
+      notifyToast('正在同步中，请稍候…');
+      return;
+    }
+    const token = getGistToken();
+    if (!token) {
+      notifyToast('请先填写 GitHub Token');
+      window.configureGistBackup();
+      return;
+    }
+
+    gistBusy = true;
+    notifyToast('正在读取 GitHub 云端备份…');
+    try {
+      const cfg = loadGistCfg();
+      if (!cfg.gistId) {
+        cfg.gistId = await findExistingYouduGist(token);
+      }
+      if (!cfg.gistId) {
+        notifyToast('未在你的 GitHub 账号下找到有度私密备份（youdu-backup.json）。');
+        return;
+      }
+
+      const res = await gistFetch(GIST_API + '/' + encodeURIComponent(cfg.gistId), {
+        method: 'GET',
+        headers: gistHeaders(token, false)
+      });
+      if (!res.ok) {
+        throw new Error(mapGistError(res.status));
+      }
+      const data = await res.json();
+      const fileObj = data && data.files ? data.files[GIST_FILENAME] : null;
+      if (!fileObj) {
+        notifyToast('该 Gist 中不包含 ' + GIST_FILENAME + ' 备份文件。');
+        return;
+      }
+
+      let rawText = fileObj.content || '';
+      if (fileObj.truncated && fileObj.raw_url) {
+        const rawRes = await gistFetch(fileObj.raw_url, { method: 'GET' });
+        if (!rawRes.ok) {
+          throw new Error('读取完整备份内容失败（HTTP ' + rawRes.status + '）。');
+        }
+        rawText = await rawRes.text();
+      }
+
+      let rawJson;
+      try {
+        rawJson = JSON.parse(rawText);
+      } catch (e) {
+        notifyToast('云端备份文件格式无法识别，未改动本地数据。');
+        return;
+      }
+
+      const nextState = rawJson && rawJson.state ? rawJson.state : rawJson;
+      if (
+        !nextState ||
+        !Array.isArray(nextState.tasks) ||
+        !Array.isArray(nextState.expenses) ||
+        !nextState.journals ||
+        typeof nextState.journals !== 'object'
+      ) {
+        notifyToast('云端备份结构无效，未改动本地数据。');
+        return;
+      }
+
+      const noteCount = Array.isArray(nextState.notes) ? nextState.notes.filter((n) => !n.deletedAt).length : 0;
+      const taskCount = nextState.tasks.filter((t) => !t.deletedAt).length;
+      const expenseCount = nextState.expenses.length;
+      const journalCount = Object.keys(nextState.journals).length;
+      const timeLabel = rawJson && rawJson.backedUpAt ? formatDateTime(new Date(rawJson.backedUpAt).getTime()) : '未知时间';
+
+      const ok = confirm(
+        '发现云端备份（' +
+          timeLabel +
+          '）：\n随手记 ' +
+          noteCount +
+          ' 条 · 任务 ' +
+          taskCount +
+          ' 条 · 花费 ' +
+          expenseCount +
+          ' 笔 · 总结 ' +
+          journalCount +
+          ' 篇\n\n恢复将覆盖当前手机浏览器中的记录（不影响 AI 密钥和 GitHub Token），确定恢复？'
+      );
+      if (!ok) return;
+
+      saveGistCfg({ gistId: cfg.gistId, lastBackupAt: cfg.lastBackupAt || Date.now() });
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(nextState));
+      notifyToast('云端恢复成功，正在刷新页面…');
+      setTimeout(() => location.reload(), 400);
+    } catch (e) {
+      notifyToast(e && e.message && e.name !== 'AbortError' ? e.message : '连接 GitHub 失败或超时，请检查网络后重试。');
+    } finally {
+      gistBusy = false;
+    }
+  };
+
+  function ensureGistDialog() {
+    let dlg = document.getElementById('webGistDialog');
+    if (dlg) return dlg;
+
+    dlg = document.createElement('dialog');
+    dlg.id = 'webGistDialog';
+    dlg.innerHTML =
+      '<h3>GitHub 私密 Gist 备份设置</h3>' +
+      '<p class="muted">数据保存在你 GitHub 账号下的单个私密 Gist（youdu-backup.json），每次备份自动覆盖同一份文件并保留历史版本。请使用只勾选 Gists 读写权限的 GitHub Token（细粒度 Token：Account permissions → Gists: Read and write；或 Classic Token：仅勾选 gist）。Token 仅保存在本机浏览器。</p>' +
+      '<div class="field"><label for="webGistTokenInput">GitHub Personal Access Token</label>' +
+      '<input id="webGistTokenInput" type="password" autocomplete="off" spellcheck="false"></div>' +
+      '<div class="field"><label for="webGistIdInput">Gist ID（可选）</label>' +
+      '<input id="webGistIdInput" type="text" autocomplete="off" spellcheck="false" placeholder="留空自动查找或创建私密 Gist"></div>' +
+      '<div class="stack">' +
+      '<button id="webGistSaveBtn" type="button" class="primary full">保存设置</button>' +
+      '<button id="webGistBackupNowBtn" type="button" class="secondary full">立即一键备份（覆盖云端）</button>' +
+      '<button id="webGistRestoreBtn" type="button" class="secondary full">从云端恢复</button>' +
+      '<button id="webGistClearBtn" type="button" class="textbutton full danger-lite">清除 Token</button>' +
+      '<button id="webGistCancelBtn" type="button" class="textbutton full">取消</button>' +
+      '</div>';
+    document.body.appendChild(dlg);
+
+    function saveDialogInputs() {
+      const tokenVal = dlg.querySelector('#webGistTokenInput').value.trim();
+      const idVal = dlg.querySelector('#webGistIdInput').value.trim();
+      if (idVal && !/^[a-fA-F0-9]{16,64}$/.test(idVal)) {
+        notifyToast('Gist ID 格式无效，通常为字母和数字组成的 16–64 位字符（留空可自动创建）。');
+        return false;
+      }
+      try {
+        if (tokenVal) {
+          localStorage.setItem(GIST_TOKEN_STORAGE, tokenVal);
+        }
+        const cfg = loadGistCfg();
+        cfg.gistId = idVal;
+        saveGistCfg(cfg);
+        refreshGistStatus();
+        return true;
+      } catch (e) {
+        notifyToast('无法保存设置');
+        return false;
+      }
+    }
+
+    dlg.querySelector('#webGistSaveBtn').addEventListener('click', () => {
+      if (!saveDialogInputs()) return;
+      dlg.close();
+      notifyToast('GitHub 备份设置已保存');
+    });
+
+    dlg.querySelector('#webGistBackupNowBtn').addEventListener('click', () => {
+      if (!saveDialogInputs()) return;
+      dlg.close();
+      window.backupToGist();
+    });
+
+    dlg.querySelector('#webGistRestoreBtn').addEventListener('click', () => {
+      if (!saveDialogInputs()) return;
+      dlg.close();
+      window.restoreFromGist();
+    });
+
+    dlg.querySelector('#webGistClearBtn').addEventListener('click', () => {
+      try {
+        localStorage.removeItem(GIST_TOKEN_STORAGE);
+        dlg.querySelector('#webGistTokenInput').value = '';
+        dlg.querySelector('#webGistTokenInput').placeholder = '输入 GitHub Personal Access Token';
+        refreshGistStatus();
+        notifyToast('Token 已清除');
+      } catch (e) {
+        notifyToast('无法清除 Token');
+      }
+    });
+
+    dlg.querySelector('#webGistCancelBtn').addEventListener('click', () => dlg.close());
+    return dlg;
+  }
+
+  window.configureGistBackup = function () {
+    const dlg = ensureGistDialog();
+    const hasToken = !!getGistToken();
+    const cfg = loadGistCfg();
+    const tokenInput = dlg.querySelector('#webGistTokenInput');
+    tokenInput.value = '';
+    tokenInput.placeholder = hasToken ? '已保存 Token，留空保留现有 Token' : '输入 GitHub Personal Access Token';
+    dlg.querySelector('#webGistIdInput').value = cfg.gistId || '';
+    dlg.showModal();
+  };
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', refreshGistStatus);
+  } else {
+    refreshGistStatus();
+  }
 
   if ('serviceWorker' in navigator) {
     window.addEventListener('load', () => {

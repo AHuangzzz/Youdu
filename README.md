@@ -64,3 +64,33 @@ git push -u origin main
 2. 点浏览器菜单 → **添加页面至 → 主屏幕**（Chrome 中是 **添加到主屏幕 / 安装应用**）。
 3. 桌面就会出现独立的 **「有度」** 图标，点开即全屏运行，而且支持离线打开。
 4. 先确认原有记录已从旧版 APK 导出备份后，把手机上那两个旧版 APK 卸载掉——之后手机就**不会再有任何智能管理器风险提示或付款弹窗**了。
+
+---
+
+## 第三步：配置 GitHub 私密 Gist 一键云端覆盖备份
+
+配置后，手机上**不会生成一堆本地备份文件**；每次点击备份都会直接覆盖你 GitHub 账号下同一个私密 Gist（`youdu-backup.json`，只有你登录自己账号可见），而且 GitHub 会自动保留历史版本，换手机也能一键拉回全部记录。
+
+1. 在 GitHub 生成一个**仅能读写 Gist 的 Token**：
+   - 点 GitHub 右上角头像 → **Settings** → 左侧最下方 **Developer settings**
+   - 展开 **Personal access tokens** → **Fine-grained tokens** → **Generate new token**
+   - **Token name** 填：`youdu-backup`
+   - **Expiration** 选一个有效期（比如 `90 days` 或 `Custom` 设更长；过期后重新生成填一下即可）
+   - 下方 **Permissions** → 点开 **Account permissions** → 找到 **Gists**，改为 **Read and write**
+   - 拉到最底部点 **Generate token**，立刻复制生成的 `github_pat_...` 字符串
+   - *（如果用 Classic token：点 Tokens (classic) → Generate new token (classic) → 只勾选 `gist` 一项即可）*
+2. 打开「有度」→ 底部 **设置** → **GitHub 设置**：
+   - 把刚复制的 Token 粘贴进去，**Gist ID 留空**，点 **保存设置**。
+3. 以后怎么用：
+   - **平时备份**：在「随手记」右上角点 **一键云备份**，或在 **设置** 里点 **一键备份到 GitHub（覆盖旧备份）**，每次都会覆盖同一份云端文件。
+   - **查看历史版本**：登录 `https://gist.github.com` 就能看到你自己的私密 `youdu-backup.json` 及每次覆盖记录。
+   - **换机恢复**：在新手机打开网页，填入同一个 Token，点 **从云端恢复** 即可。
+
+---
+
+## 如何把更新同步到你的 GitHub 仓库
+
+以后修改了 `youdu-web` 里的文件，只需把改动的文件覆盖传到 GitHub：
+- **网页端**：打开你的 GitHub 仓库 → **Add file → Upload files** → 把更新过的文件（如 `index.html`、`web-bridges.js`、`sw.js`、`README.md`）拖进去覆盖 → **Commit changes**。
+- **命令行**：`git add . && git commit -m "add gist backup" && git push`。
+- 等约 1 分钟 GitHub Pages 部署完成后，在手机上关闭再重新打开「有度」PWA，即可自动更新。

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'youdu-pwa-v1';
+const CACHE_NAME = 'youdu-pwa-v2';
 const ASSETS = [
   './',
   './index.html',
@@ -34,29 +34,21 @@ self.addEventListener('fetch', (event) => {
   }
 
   event.respondWith(
-    caches.match(req).then((cached) => {
-      if (cached) {
-        event.waitUntil(
-          fetch(req).then((res) => {
-            if (res && res.status === 200 && res.type === 'basic') {
-              return caches.open(CACHE_NAME).then((cache) => cache.put(req, res.clone()));
-            }
-          }).catch(() => {})
-        );
-        return cached;
-      }
-
-      return fetch(req).then((res) => {
+    fetch(req)
+      .then((res) => {
         if (res && res.status === 200 && res.type === 'basic') {
           const clone = res.clone();
           caches.open(CACHE_NAME).then((cache) => cache.put(req, clone));
         }
         return res;
-      }).catch(() => {
-        if (req.mode === 'navigate') {
-          return caches.match('./index.html');
-        }
-      });
-    })
+      })
+      .catch(() =>
+        caches.match(req).then((cached) => {
+          if (cached) return cached;
+          if (req.mode === 'navigate') {
+            return caches.match('./index.html');
+          }
+        })
+      )
   );
 });
